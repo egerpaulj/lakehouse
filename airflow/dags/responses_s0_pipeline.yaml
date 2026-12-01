@@ -14,6 +14,7 @@
 # ner_nel, embedding): schedule, paused (default false), limit (rows per run),
 # and model/strategy/ollama_host (summary, ner_nel; defaults
 # http://ollama-summary:11434 and http://ollama-ner:11434) or api_url (embedding).
+
 pipelines:
   - name: crawler_responses
     source_table: crawler.responses_b0
@@ -36,7 +37,7 @@ pipelines:
       strategy: ollama
       ollama_host: http://ollama-ner:11434
     embedding:
-      schedule: "@hourly"
+      schedule: "*/10 * * * *"
       limit: 200
       api_url: http://embedding-api:8000
   - name: books
@@ -47,16 +48,19 @@ pipelines:
     merge_key: chapter_id
     cdf:
       schedule: "@hourly"
+      paused: True
     ner_nel:
       schedule: "@hourly"
       limit: 50
       model: qwen3:14b
       strategy: ollama
       ollama_host: http://ollama-ner:11434
+      paused: True
     embedding:
       schedule: "@hourly"
       limit: 200
       api_url: http://embedding-api:8000
+      paused: True
   - name: documents
     source_table: crawler.documents_b0
     target_table: crawler.documents_s0
@@ -65,13 +69,16 @@ pipelines:
     merge_key: document_id
     cdf:
       schedule: "@hourly"
+      paused: True
     ner_nel:
       schedule: "@hourly"
       limit: 50
       model: qwen3:14b
       strategy: ollama
       ollama_host: http://ollama-ner:11434
+      paused: True
     embedding:
       schedule: "@hourly"
       limit: 200
       api_url: http://embedding-api:8000
+      paused: True

@@ -16,7 +16,9 @@ jobs:
     mongo_collection: crawler_responses_datalake
     catalog_database: crawler
     catalog_table: responses_b0
-    schedule: "@hourly"
+    batch_limit: 100000
+    schedule: "*/10 * * * *"
+    delete_synced: true
   - name: stock_data
     mongo_uri: mongodb://mongodb:27017
     mongo_database: Crawler
@@ -36,7 +38,8 @@ jobs:
     upsert_key: Code
     hash_exclude_columns: [LastCrawled, Created, Updated]
     json_columns: [Unmapped]
-    schedule: "@hourly"
+    batch_limit: 100000
+    schedule: "*/10 * * * *"
   - name: shab_publications
     mongo_uri: mongodb://mongodb:27017
     mongo_database: Crawler
@@ -46,4 +49,5 @@ jobs:
     upsert_key: _id
     hash_exclude_columns: [Timestamp, Created, Updated]
     delete_synced: true
-    schedule: "@hourly"
+    batch_limit: 100000
+    schedule: "*/10 * * * *"

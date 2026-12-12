@@ -1,4 +1,4 @@
-"""Decorate rows of the silver (s0) table with LLM / embedding derived columns.
+"""Decorate rows of a Delta silver table with LLM / embedding derived columns.
 
 Decorators (select with --decorator):
 
@@ -11,7 +11,7 @@ Decorators (select with --decorator):
 Each run decorates up to ``--limit`` rows that are still missing the value, so
 runs are idempotent and failed rows are retried on the next run. The LLM
 decorators talk to an Ollama instance (model, strategy and host configurable).
-Results are merged back into s0 by key through Spark Connect.
+Results are merged back into the target by key through Spark Connect.
 """
 
 import argparse
@@ -203,6 +203,8 @@ def main(argv=None) -> None:
                 f"SELECT {select_cols} FROM {args.table} WHERE {where} LIMIT {args.limit}"
             ).collect()
         ]
+        if args.key_column == "text_hash":
+            pending = list({row["key"]: row for row in pending}.values())
         logger.info("%s: %d row(s) to decorate", args.decorator, len(pending))
         metrics.pending(len(pending))
 

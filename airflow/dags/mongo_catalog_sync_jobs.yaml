@@ -7,7 +7,9 @@
 # partition_timestamp_column (derive year/month and partition by both),
 # upsert_key (additive hash-based merge on this column; nothing is deleted
 # from MongoDB or the target), hash_exclude_columns (ignored in the hash) and
-# json_columns (stored as JSON strings, for free-form maps) and delete_synced
+# json_columns (stored as JSON strings, for free-form maps), responses_raw
+# (append using the migrated response schema without enabling CDF),
+# responses_ready_table (default crawler.responses_gold) and delete_synced
 # (with upsert_key: delete source documents after they are merged).
 jobs:
   - name: crawler_articles
@@ -15,7 +17,8 @@ jobs:
     mongo_database: Crawler
     mongo_collection: crawler_responses_datalake
     catalog_database: crawler
-    catalog_table: responses_b0
+    catalog_table: responses_raw
+    responses_raw: true
     batch_limit: 100000
     schedule: "*/10 * * * *"
     delete_synced: true

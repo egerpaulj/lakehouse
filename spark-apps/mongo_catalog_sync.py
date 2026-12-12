@@ -92,6 +92,16 @@ def parse_args(argv=None) -> argparse.Namespace:
         action="store_true",
         help="Read and catalog documents but skip deleting them from MongoDB",
     )
+    parser.add_argument(
+        "--responses-raw",
+        action="store_true",
+        help="Append to the pre-created responses raw table using its explicit schema, without CDF",
+    )
+    parser.add_argument(
+        "--responses-ready-table",
+        default="crawler.responses_gold",
+        help="Gold table whose presence marks a completed responses migration",
+    )
     return parser.parse_args(argv)
 
 
@@ -236,6 +246,28 @@ def main(argv=None) -> None:
                 )
 
         full_table_name = f"spark_catalog.{args.catalog_database}.{table_name}"
+        if args.responses_raw:
+            if args.upsert_key or args.partition_timestamp_column:
+                raise ValueError("--responses-raw cannot be combined with upsert or partition options")
+            for table in (full_table_name, args.responses_ready_table):
+                if not spark.catalog.tableExists(table):
+                    raise RuntimeError(f"Missing {table}; migrate responses before enabling ingestion")
+            from responses_pipeline import RAW_COLUMNS, project, require_migration, require_raw_schema
+
+            require_migration(spark, args.responses_ready_table)
+            require_raw_schema(spark, full_table_name)
+            source_ids = [row["id"] for row in read_df.select(F.col("_id").alias("id")).collect()]
+            project(read_df, RAW_COLUMNS).write.mode("append").insertInto(full_table_name)
+            read_df.unpersist()
+            if args.dry_run:
+                print("Dry run: skipping deletion of synced documents from MongoDB")
+                return
+            deleted = delete_synced_documents(
+                args.mongo_uri, args.mongo_database, args.mongo_collection, source_ids
+            )
+            print(f"Wrote {total} document(s) to {full_table_name}; deleted {deleted} from MongoDB")
+            return
+
         if args.upsert_key:
             exclude = [c.strip() for c in args.hash_exclude_columns.split(",") if c.strip()]
             source_ids = [row["id"] for row in read_df.select(F.col("_id").alias("id")).collect()]

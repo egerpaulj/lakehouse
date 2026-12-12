@@ -342,6 +342,7 @@ services:
       - >-
         exec su airflow -s /bin/bash -c
         "airflow db migrate;
+        airflow pools set responses_promotion 1 'Serialize response promotions';
         if ! airflow users list --output json | grep -q '$${AIRFLOW_ADMIN_USERNAME}';
         then airflow users create
         --username '$${AIRFLOW_ADMIN_USERNAME}'

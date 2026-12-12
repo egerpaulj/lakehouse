@@ -359,77 +359,90 @@ see those READMEs for supported file extensions and how to drop files into
 the inbox folders.
 
 
-## Medallion: Bronze to Silver (responses_b0 -> responses_s0)
+## Responses: raw, silver and gold
 
-The crawler data follows a medallion layout in the Delta catalog:
+The responses pipeline uses Delta for all three tables. Raw and silver have CDF
+disabled; gold has CDF enabled. MongoDB feeds `crawler.responses_raw`.
+`responses_s0_crawler_responses_raw_to_silver` hashes `text` with SHA-256,
+checks both silver and gold, and moves one row per new hash into
+`crawler.responses_silver`. Rows whose hash is already in silver or gold (or
+repeated within the batch) are not moved but are removed from raw, so raw
+drains; rows with null text or null `_id` remain in raw. Silver is decorated by the independently scheduled summary,
+NER/NEL and embedding jobs.
 
-| Layer | Table | Content | Produced by |
-|-------|-------|---------|-------------|
-| Bronze (b0) | `crawler.responses_b0` | Raw crawler documents, appended as-is from MongoDB (with `_synced_at`). Change Data Feed is enabled. | `mongo_catalog_sync_crawler_articles` DAG |
-| Silver (s0) | `crawler.responses_s0` | Same rows, kept in sync with b0 through its Change Data Feed, **decorated** with `summary`, `ner_nel`, `text_embedding_dense`/`_sparse`, `summary_embedding_dense` (summary: dense only). | four independent `responses_s0_crawler_responses_*` DAGs |
+`responses_s0_crawler_responses_gold` moves complete silver rows into
+`crawler.responses_gold`, deduplicating by `text_hash`. Its required non-null
+fields are configured in `gold.required_columns` in
+[`responses_s0_pipeline.yaml`](airflow/dags/responses_s0_pipeline.yaml).
+Promotions write the destination before deleting selected source rows, and use
+persistent pending tables to resume interrupted runs. Both promotions also
+deduplicate silver by `text_hash`, keeping the most decorated row (this cleans
+up duplicates carried over by the migration), and `responses_gold` promotion
+deletes silver rows whose hash is already in gold. A silver row with the same
+`_id` as a promoted row is kept if it changed after the promotion snapshot.
+Do not remove pending
+tables manually without reconciling their contents. Both promotion DAGs must
+use the same single-slot `responses_promotion` pool; do not run the promotion
+commands concurrently outside Airflow.
 
-```mermaid
-flowchart LR
-    mongo[("MongoDB<br/>crawler_responses_datalake")]
-    subgraph bronze["Bronze"]
-        b0[("responses_b0<br/>Delta + CDF")]
-    end
-    subgraph silver["Silver"]
-        s0[("responses_s0<br/>Delta")]
-    end
-    ollama["Ollama<br/>(LLM)"]
-    api["Embedding API<br/>(BGE-M3)"]
-    models[("BAAI/bge-m3<br/>baked into image")]
+Gold uses `delta.deletedFileRetentionDuration = interval 1 day` and runs
+`VACUUM ... RETAIN 24 HOURS` after a promotion. Consumers must process CDF
+within that window, and readers/writers must not run longer than the retention
+period. History and CDF older than a day may be unavailable.
 
-    mongo -->|"mongo_catalog_sync (hourly)"| b0
-    b0 -->|"CDF stream, MERGE by _id<br/>(cdf DAG)"| s0
-    s0 -->|"rows missing summary"| sum["summary DAG"]
-    sum -->|"llm-summary"| ollama
-    sum -->|"summary"| s0
-    s0 -->|"rows missing ner_nel"| ner["ner_nel DAG"]
-    ner -->|"llm-ner-nel"| ollama
-    ner -->|"ner_nel (JSON)"| s0
-    s0 -->|"rows with a summary"| emb["embedding DAG"]
-    emb -->|"POST /embed"| api
-    models -->|"loaded at start"| api
-    emb -->|"text/summary embeddings (_dense, _sparse)"| s0
-```
+### One-time production migration
 
-The DAG factory `airflow/dags/responses_s0_pipeline.py` creates, per entry in
-[`airflow/dags/responses_s0_pipeline.yaml`](airflow/dags/responses_s0_pipeline.yaml),
-**four independent DAGs** (not chained), so each job can be scheduled, paused,
-triggered and retried on its own:
+The migration is an explicit, reusable command; deploying the DAGs does not
+migrate data automatically. It copies the legacy Delta tables into new,
+explicitly typed tables, preserves the originals, and checks row counts. It
+stops if any destination exists, a source is missing, or a source contains
+unexpected columns or types. Review the schema in
+[`responses_pipeline.py`](spark-apps/responses_pipeline.py) against the actual
+production tables before proceeding; reconcile any schema differences first.
 
-| DAG | Job |
-|-----|-----|
-| `responses_s0_<name>_cdf` | CDF stream b0 -> s0 |
-| `responses_s0_<name>_summary` | summarize `text` -> `summary` |
-| `responses_s0_<name>_ner_nel` | NER/NEL -> `ner_nel` |
-| `responses_s0_<name>_embedding` | embed `text` and `summary` (only rows that have a summary) |
+1. Back up the legacy tables. Pause `mongo_catalog_sync_crawler_articles` and
+   all `responses_s0_crawler_responses_*` DAGs, including the old `_cdf` DAG.
+   Wait for all running tasks and any external writers to finish. Keep them
+   paused throughout the migration.
+2. Deploy the updated Airflow image and configuration. The single-slot
+   `responses_promotion` pool is created automatically at container start. To create it
+   manually elsewhere:
 
-Each job has its own `schedule`, `limit` (rows per run), `paused` flag (create the DAG
-paused) and model/strategy/api settings in the YAML. Because every decorator only
-selects rows still missing its value, the jobs can run in any order; rows that arrive
-later are picked up by the next run. Airflow uses the `LocalExecutor`
-(up to `AIRFLOW__CORE__PARALLELISM` tasks at once), so long Spark tasks no longer block
-the scheduler.
+   ```bash
+   docker compose exec airflow airflow pools set responses_promotion 1 "Serialize response promotions"
+   ```
 
-### Bronze to Silver: Change Data Feed stream
+3. Run the migration **once per environment**: trigger the manual-only DAG
+   `responses_s0_crawler_responses_migrate` in the Airflow UI (it reads the legacy table
+   names from `responses_s0_pipeline.yaml`), or run the equivalent command, using that environment's Spark
+   connection and table names. The defaults are shown explicitly:
 
-`spark-apps/cdf_b0_to_s0.py` uses the `delta_streaming` package
-(`lakehouse_data/`). On the first run it enables CDF on b0 (also done by
-`mongo_catalog_sync.py` for new tables), creates s0 from a snapshot of b0 plus the
-empty decorator columns, and starts the stream at that version. Each run then
-processes the changes since the last checkpoint (`availableNow`) and `MERGE`s them
-into s0 by `_id`: inserts and updates are upserted, deletes are removed. Only the
-b0 columns are written, so decorator values already in s0 are preserved.
-Metrics are emitted to StatsD like the other streaming pipelines.
+   ```bash
+   docker compose exec airflow python /opt/spark-apps/responses_pipeline.py migrate \
+     --old-raw-table crawler.responses_b0 --old-silver-table crawler.responses_s0 \
+     --raw-table crawler.responses_raw --silver-table crawler.responses_silver \
+     --gold-table crawler.responses_gold
+   ```
+
+   A pre-existing `responses_raw`, `responses_silver`, or `responses_gold`
+   requires manual reconciliation; the migration will not overwrite it. If
+   migration fails partway, inspect and reconcile the newly created tables
+   before retrying. Do not resume ingestion against a partial migration.
+4. Verify counts, schemas, table properties, hashes and representative
+   decorated rows against the originals. Then enable ingestion and the new
+   raw-to-silver, decorator, and gold DAGs. Keep the legacy responses `_cdf`
+   DAG disabled. Retain the old tables until the cutover has been verified.
+
+The same options work for other environments; update both DAG YAML files to
+match any non-default table names, including `responses_ready_table` for the
+MongoDB job. Migration and promotions require Spark Connect and the Delta
+runtime. Book and document CDF jobs are unchanged.
 
 ### Decorators
 
 All decorators are run by `spark-apps/decorate_s0.py --decorator <name>`. Each run
-selects up to `limit` s0 rows that still lack the value, computes it, and merges it
-back by `_id`. They are therefore idempotent, and rows that fail (for example an
+selects up to `limit` silver rows that still lack the value, computes it, and merges it
+back by `text_hash` for responses. They are therefore idempotent, and rows that fail (for example an
 LLM error) are retried on the next run. They run in the `/opt/decorators-venv`
 virtualenv inside the Airflow image so the LLM client dependencies do not clash
 with Airflow.
@@ -445,15 +458,14 @@ with Airflow.
 3. **embedding** - calls the separate **embedding API** (`embedding_api/`, Compose service
    `embedding-api`) to embed `text` and `summary` in one BGE-M3 call into dense (`array<float>`) and sparse
    (`map<string,float>`, token id -> weight) columns `text_embedding_dense`/`_sparse` and
-   `summary_embedding_dense` (summary: dense only) (missing columns are added to existing s0 tables). Only rows that already have a
+   `summary_embedding_dense` (summary: dense only). Only rows that already have a
    `summary` are embedded, so run it after the summary job. `embeddings.api_url` is configurable.
 
 ### Metrics
 
-All four jobs report to the Grafana **Delta streaming** dashboard (pick the stream with the `$stream` variable):
+Decorator jobs report to the Grafana **Delta streaming** dashboard (pick the stream with the `$stream` variable):
 
-- `crawler_responses_s0` - the CDF b0 to s0 job (rows processed, inserts/updates, batch duration). Runs with no changes emit nothing.
-- `crawler_responses_s0_summary`, `_ner_nel`, `_embeddings` - rows pending, rows decorated by status (succeeded/failed), batch duration.
+- `crawler_responses_silver_summary`, `_ner_nel`, `_embeddings` - rows pending, rows decorated by status (succeeded/failed), batch duration.
 
 ### Embedding API
 
@@ -503,7 +515,7 @@ Run a decorator manually:
 ```bash
 docker compose exec airflow bash -c "SPARK_CONNECT_URL=sc://spark-connect:15002 \
   /opt/decorators-venv/bin/python /opt/spark-apps/decorate_s0.py \
-  --decorator summary --table crawler.responses_s0 --model gemma3:12b --limit 10"
+  --decorator summary --table crawler.responses_silver --key-column text_hash --model gemma3:12b --limit 10"
 ```
 
 

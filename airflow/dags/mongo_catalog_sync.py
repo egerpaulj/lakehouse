@@ -49,6 +49,10 @@ def build_spark_submit_command(job: dict) -> str:
         args += ["--json-columns", ",".join(job["json_columns"])]
     if job.get("dry_run"):
         args += ["--dry-run"]
+    if job.get("responses_raw"):
+        args += ["--responses-raw"]
+        if job.get("responses_ready_table"):
+            args += ["--responses-ready-table", job["responses_ready_table"]]
 
     args_str = " ".join(args)
     return (
